@@ -14,7 +14,7 @@ const RECURRENCE_OPTIONS = [
   { value: "custom", label: "Custom" },
 ];
 
-const isoToday = () => new Date().toISOString().slice(0, 10);
+const isoToday = () => ymd(new Date());
 const toDate = (s) => (s ? new Date(`${s}T00:00:00`) : null);
 const fmtDate = (s) => {
   if (!s) return "—";
@@ -42,8 +42,13 @@ const addDays = (date, n) => {
   d.setDate(d.getDate() + n);
   return d;
 };
-const ymd = (d) => d.toISOString().slice(0, 10);
-const diffDays = (a, b) => Math.floor((a - b) / (1000 * 60 * 60 * 24));
+const ymd = (d) => [d.getFullYear(), d.getMonth() + 1, d.getDate()]
+  .map((part) => String(part).padStart(2, "0")).join("-");
+const calendarDay = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+const diffDays = (a, b) => (calendarDay(a) - calendarDay(b)) / 86400000;
+
+const isComplete = (task, day) =>
+  task.completed && (!task.recurrence || task.recurrence === "none" || task.completedDate === day);
 
 const recurrenceMatch = (task, dateStr) => {
   const target = toDate(dateStr);
@@ -57,13 +62,14 @@ const recurrenceMatch = (task, dateStr) => {
   if (rec === "daily") return true;
   if (rec === "weekly") return delta % 7 === 0;
   if (rec === "biweekly") return delta % 14 === 0;
-  if (rec === "monthly") return delta % 30 === 0;
-  if (rec === "bimonthly") return delta % 60 === 0;
-  if (rec === "quarterly") return delta % 91 === 0;
-  if (rec === "yearly") return delta % 365 === 0;
   if (rec === "every_X_days") return delta % (task.customEvery || 1) === 0;
   if (rec === "every_X_weeks") return delta % ((task.customEvery || 1) * 7) === 0;
-  if (rec === "every_X_months") return delta % ((task.customEvery || 1) * 30) === 0;
+  const interval = { monthly: 1, bimonthly: 2, quarterly: 3, yearly: 12, every_X_months: task.customEvery || 1 }[rec];
+  if (interval) {
+    const months = (target.getFullYear() - start.getFullYear()) * 12 + target.getMonth() - start.getMonth();
+    const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    return months % interval === 0 && target.getDate() === Math.min(start.getDate(), lastDay);
+  }
   return false;
 };
 
@@ -76,7 +82,14 @@ const defaultData = {
 };
 
 export default function App() {
-  const [appData, setAppData] = useState(defaultData);
+  const [appData, setAppData] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      return saved ? { ...defaultData, ...JSON.parse(saved) } : defaultData;
+    } catch {
+      return defaultData;
+    }
+  });
   const [view, setView] = useState("home");
   const [homeMode, setHomeMode] = useState("today");
   const [weekAnchor, setWeekAnchor] = useState(isoToday());
@@ -121,18 +134,6 @@ export default function App() {
   const rewardsRef = useRef(appData.rewards);
 
   useEffect(() => {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        setAppData({ ...defaultData, ...parsed });
-      } catch {
-        setAppData(defaultData);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
     rewardsRef.current = appData.rewards;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appData));
   }, [appData]);
@@ -150,7 +151,7 @@ export default function App() {
     return appData.tasks
       .filter((t) => recurrenceMatch(t, today))
       .sort((a, b) => {
-        if (a.completed !== b.completed) return a.completed ? 1 : -1;
+        if (isComplete(a, today) !== isComplete(b, today)) return isComplete(a, today) ? 1 : -1;
         return getPriorityTier(b.urgency, b.importance).score - getPriorityTier(a.urgency, a.importance).score;
       });
   }, [appData.tasks, today]);
@@ -166,8 +167,9 @@ export default function App() {
       const next = deepClone(prev);
       const t = next.tasks.find((x) => x.id === id);
       if (!t) return prev;
-      t.completed = !t.completed;
-      t.completedDate = t.completed ? isoToday() : null;
+      const day = isoToday();
+      t.completed = !isComplete(t, day);
+      t.completedDate = t.completed ? day : null;
       if (t.completed && t.rewardEligible && rewardsRef.current.length) {
         setTimeout(() => {
           const pick = rewardsRef.current[Math.floor(Math.random() * rewardsRef.current.length)];
@@ -314,7 +316,7 @@ export default function App() {
       <div style={{ maxWidth: 1100, margin: "14px auto", padding: "0 14px" }}>
         {view === "home" && <>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
-            <div style={{ display: "flex", gap: 6 }}>{["today", "week", "month"].map((m) => <button key={m} className="chip" style={{ background: homeMode === m ? "#D4364A", color: homeMode === m ? "#fff" : "#333" }} onClick={() => setHomeMode(m)}>{m[0].toUpperCase() + m.slice(1)}</button>)}</div>
+            <div style={{ display: "flex", gap: 6 }}>{["today", "week", "month"].map((m) => <button key={m} className="chip" style={{ background: homeMode === m ? "#D4364A" : undefined, color: homeMode === m ? "#fff" : "#333" }} onClick={() => setHomeMode(m)}>{m[0].toUpperCase() + m.slice(1)}</button>)}</div>
             <button className="btn btn-main" onClick={() => { setView("addTask"); setTaskDueDate(today); }}>+ Add Task</button>
           </div>
 
@@ -330,8 +332,8 @@ export default function App() {
               <h3 style={{ marginTop: 0 }}>Today’s Tasks</h3>
               {todayTasks.map((t) => {
                 const tier = getPriorityTier(t.urgency, t.importance);
-                return <div key={t.id} style={{ display: "grid", gridTemplateColumns: "26px 1fr auto", gap: 10, alignItems: "center", padding: "8px 0", borderTop: "1px solid #f1e7ea", opacity: t.completed ? .6 : 1 }}>
-                  <input type="checkbox" checked={t.completed} onChange={() => completeTask(t.id)} style={{ accentColor: tier.color }} />
+                return <div key={t.id} style={{ display: "grid", gridTemplateColumns: "26px 1fr auto", gap: 10, alignItems: "center", padding: "8px 0", borderTop: "1px solid #f1e7ea", opacity: isComplete(t, today) ? .6 : 1 }}>
+                  <input type="checkbox" checked={isComplete(t, today)} onChange={() => completeTask(t.id)} style={{ accentColor: tier.color }} />
                   <button className="chip" style={{ textAlign: "left", borderColor: tier.color }} onClick={() => { setSelectedTaskId(t.id); setView("taskDetail"); }}>
                     <div style={{ fontWeight: 700 }}>{t.name} {t.rewardEligible && "🎁"}</div>
                     <div className="tiny">{t.recurrence} · {fmtDate(t.dueDate)} {t.fromProtocol ? `· ${t.fromProtocol}` : ""} {t.fromProject ? `· ${t.fromProject}` : ""}</div>
